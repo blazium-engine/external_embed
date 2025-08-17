@@ -1,0 +1,42 @@
+# Git files
+.git
+.gitignore
+
+# Documentation
+*.md
+docs/
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+*.log
+
+# Test artifacts
+testdata/
+*.test
+
+# Build artifacts
+bin/
+dist/
+build/
+
+# Docker files
+Dockerfile*
+.dockerignore
+
+# Scripts (we'll copy them separately if needed)
+*.ps1
+*.sh
+
+# Example data (optional, remove if you want to include it)
+example/

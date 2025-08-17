@@ -1,0 +1,262 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop, feature/*, bugfix/*, hotfix/* ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+    inputs:
+      go_version:
+        description: 'Go version to use'
+        required: true
+        default: '1.24'
+        type: choice
+        options:
+        - '1.24'
+        - '1.23'
+        - '1.22'
+        - '1.21'
+
+env:
+  GO_VERSION: ${{ github.event.inputs.go_version || '1.24' }}
+
+jobs:
+  test:
+    name: Test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        go-version: [1.24, 1.23, 1.22]
+        exclude:
+          # Skip older Go versions on newer OS
+          - os: ubuntu-latest
+            go-version: 1.21
+          - os: windows-latest
+            go-version: 1.21
+          - os: macos-latest
+            go-version: 1.21
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go ${{ matrix.go-version }}
+      uses: actions/setup-go@v4
+      with:
+        go-version: ${{ matrix.go-version }}
+
+    - name: Cache Go modules
+      uses: actions/cache@v3
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: ${{ runner.os }}-go-${{ matrix.go-version }}-${{ hashFiles('**/go.sum') }}
+        restore-keys: |
+          ${{ runner.os }}-go-${{ matrix.go-version }}-
+
+    - name: Install dependencies
+      run: go mod download
+
+    - name: Run linter
+      run: |
+        go install golang.org/x/lint/golint@latest
+        golint ./...
+
+    - name: Run vet
+      run: go vet ./...
+
+    - name: Run tests
+      run: go test -v -race -coverprofile=coverage.out ./...
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./coverage.out
+        flags: unittests
+        name: codecov-umbrella
+        fail_ci_if_error: false
+
+  benchmark:
+    name: Benchmark
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.24'
+
+    - name: Install dependencies
+      run: go mod download
+
+    - name: Build benchmark tool
+      run: go build -o benchmark ./cmd/benchmark/
+
+    - name: Create test data
+      run: |
+        mkdir -p test_benchmark_data
+        echo "Test file content" > test_benchmark_data/test.txt
+        mkdir -p test_benchmark_data/subdir
+        echo "Subdir file" > test_benchmark_data/subdir/config.json
+        echo "Hidden file" > test_benchmark_data/.hidden
+        echo "Temp file" > test_benchmark_data/temp.tmp
+
+    - name: Run benchmarks
+      run: |
+        mkdir -p benchmark_results
+        ./benchmark -input test_benchmark_data -output benchmark_results -type all -verbose
+
+    - name: Upload benchmark results
+      uses: actions/upload-artifact@v3
+      with:
+        name: benchmark-results
+        path: benchmark_results/
+
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        scan-type: 'fs'
+        scan-ref: '.'
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+
+    - name: Upload Trivy scan results to GitHub Security tab
+      uses: github/codeql-action/upload-sarif@v2
+      if: always()
+      with:
+        sarif_file: 'trivy-results.sarif'
+
+  build:
+    name: Build
+    runs-on: ${{ matrix.os }}
+    needs: test
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        go-version: [1.24]
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: ${{ matrix.go-version }}
+
+    - name: Install dependencies
+      run: go mod download
+
+    - name: Build all tools
+      run: |
+        go build -o external_embed ./cmd/pack/
+        go build -o benchmark ./cmd/benchmark/
+
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: build-${{ matrix.os }}
+        path: |
+          external_embed
+          benchmark
+
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    needs: [test, benchmark, security, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version: '1.24'
+
+    - name: Build release binaries
+      run: |
+        # Build for multiple platforms
+        GOOS=linux GOARCH=amd64 go build -o external_embed-linux-amd64 ./cmd/pack/
+        GOOS=linux GOARCH=arm64 go build -o external_embed-linux-arm64 ./cmd/pack/
+        GOOS=windows GOARCH=amd64 go build -o external_embed-windows-amd64.exe ./cmd/pack/
+        GOOS=darwin GOARCH=amd64 go build -o external_embed-darwin-amd64 ./cmd/pack/
+        GOOS=darwin GOARCH=arm64 go build -o external_embed-darwin-arm64 ./cmd/pack/
+
+    - name: Create release
+      uses: actions/create-release@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: v${{ github.run_number }}
+        release_name: Release v${{ github.run_number }}
+        draft: false
+        prerelease: false
+
+    - name: Upload release assets
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: ./external_embed-linux-amd64
+        asset_name: external_embed-linux-amd64
+        asset_content_type: application/octet-stream
+
+    - name: Upload release assets
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: ./external_embed-linux-arm64
+        asset_name: external_embed-linux-arm64
+        asset_content_type: application/octet-stream
+
+    - name: Upload release assets
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: ./external_embed-windows-amd64.exe
+        asset_name: external_embed-windows-amd64.exe
+        asset_content_type: application/octet-stream
+
+    - name: Upload release assets
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: ./external_embed-darwin-amd64
+        asset_name: external_embed-darwin-amd64
+        asset_content_type: application/octet-stream
+
+    - name: Upload release assets
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ steps.create_release.outputs.upload_url }}
+        asset_path: ./external_embed-darwin-arm64
+        asset_name: external_embed-darwin-arm64
+        asset_content_type: application/octet-stream
